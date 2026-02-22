@@ -1,0 +1,211 @@
+diff --git a/lib/Socket/Client/websocket.js b/lib/Socket/Client/websocket.js
+index 975b9f96124a8518bb75ff27989a85b08daa2f96..4b2f4a15ef9c97b7af847d390b7e0f17f1342b0f 100644
+--- a/lib/Socket/Client/websocket.js
++++ b/lib/Socket/Client/websocket.js
+@@ -30,7 +30,7 @@ export class WebSocketClient extends AbstractSocketClient {
+             agent: this.config.agent
+         });
+         this.socket.setMaxListeners(0);
+-        const events = ['close', 'error', 'upgrade', 'message', 'open', 'ping', 'pong', 'unexpected-response'];
++        const events = ['close', 'error', 'message', 'open', 'ping', 'pong'];
+         for (const event of events) {
+             this.socket?.on(event, (...args) => this.emit(event, ...args));
+         }
+diff --git a/lib/Socket/socket.js b/lib/Socket/socket.js
+index 98874adf349f3e471f30ff3ddd4888a90617f287..6efb98fd3a7500e12c3413de57c1fa3eadc368d3 100644
+--- a/lib/Socket/socket.js
++++ b/lib/Socket/socket.js
+@@ -224,6 +224,9 @@ export const makeSocket = (config) => {
+     let closed = false;
+     /** log & process any unexpected errors */
+     const onUnexpectedError = (err, msg) => {
++        if (!ws.isOpen) {
++            return;
++        }
+         logger.error({ err }, `unexpected error in '${msg}'`);
+     };
+     /** await the next incoming message */
+diff --git a/lib/Types/Message.d.ts b/lib/Types/Message.d.ts
+index b0d7df8b5fd47ea2d09079c0df2905d1b658e5b3..945e3b2b8f89389029933ad431dd15cc8ee9f635 100644
+--- a/lib/Types/Message.d.ts
++++ b/lib/Types/Message.d.ts
+@@ -131,7 +131,7 @@ export type AnyMediaMessageContent = (({
+     isAnimated?: boolean;
+ } & WithDimensions) | ({
+     document: WAMediaUpload;
+-    mimetype: string;
++    mimetype?: string;
+     fileName?: string;
+     caption?: string;
+ } & Contextable)) & {
+@@ -237,6 +237,7 @@ export type MiscMessageGenerationOptions = MinimalRelayOptions & {
+     font?: number;
+     /** if it is broadcast */
+     broadcast?: boolean;
++    waveformProxy?: Buffer | null;
+ };
+ export type MessageGenerationOptionsFromContent = MiscMessageGenerationOptions & {
+     userJid: string;
+diff --git a/lib/Utils/auth-utils.js b/lib/Utils/auth-utils.js
+index febe1a5950ed633c737f23491b1944ceafe91914..f1afebbda96a57fdd88307f6b7f4113d6adfee41 100644
+--- a/lib/Utils/auth-utils.js
++++ b/lib/Utils/auth-utils.js
+@@ -424,6 +424,16 @@ export const addTransactionCapability = (state, logger, { maxCommitRetries, dela
+                 }
+             }
+         },
++        clear: () => {
++            if (isInTransaction()) {
++                logger.trace('clearing cache in transaction');
++                transactionCache = {};
++                mutations = {};
++            }
++            else {
++                return state.clear();
++            }
++        },
+         isInTransaction,
+         async transaction(work, key) {
+             const releaseTxMutex = await getTransactionMutex(key).acquire();
+diff --git a/lib/Utils/link-preview.js b/lib/Utils/link-preview.js
+index 6dfd9f13d5d16f88b79181e9beb3a79c47256bc8..ab4b222033e1db289797e481a7cb1d84a801a524 100644
+--- a/lib/Utils/link-preview.js
++++ b/lib/Utils/link-preview.js
+@@ -1,6 +1,40 @@
+ import { prepareWAMessageMedia } from './messages.js';
+ import { extractImageThumb, getHttpStream } from './messages-media.js';
+ const THUMBNAIL_WIDTH_PX = 192;
++const isYouTubeUrl = (url) => {
++    return /(?:youtube\.com\/watch\?v=|youtu\.be\/)/.test(url);
++};
++const getVideoId = (url) => {
++    const match = url.match(/(?:youtube\.com\/watch\?v=|youtu\.be\/)([^&]+)/);
++    return match ? match[1] : null;
++};
++const getYouTubeLinkPreview = async (videoUrl) => {
++    const videoId = getVideoId(videoUrl);
++    if (!videoId) {
++        throw new Error('Invalid YouTube URL');
++    }
++    const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(videoUrl)}&format=json`;
++    const response = await fetch(oembedUrl);
++    if (!response.ok) {
++        throw new Error(`Failed to fetch YouTube oEmbed data: ${response.statusText}`);
++    }
++    const data = await response.json();
++    return {
++        url: videoUrl,
++        title: data.title,
++        siteName: 'YouTube',
++        description: `${data.author_name}`,
++        mediaType: 'video.other',
++        contentType: 'text/html; charset=utf-8',
++        images: [
++            `https://img.youtube.com/vi/${videoId}/maxresdefault.jpg`,
++            `https://img.youtube.com/vi/${videoId}/sddefault.jpg`,
++            data.thumbnail_url
++        ],
++        videos: [],
++        favicons: ['https://www.youtube.com/favicon.ico']
++    };
++};
+ /** Fetches an image and generates a thumbnail for it */
+ const getCompressedJpegThumbnail = async (url, { thumbnailWidth, fetchOpts }) => {
+     const stream = await getHttpStream(url, fetchOpts);
+@@ -18,35 +52,39 @@ export const getUrlInfo = async (text, opts = {
+     fetchOpts: { timeout: 3000 }
+ }) => {
+     try {
+-        // retries
+-        const retries = 0;
+-        const maxRetry = 5;
+         const { getLinkPreview } = await import('link-preview-js');
+         let previewLink = text;
+         if (!text.startsWith('https://') && !text.startsWith('http://')) {
+             previewLink = 'https://' + previewLink;
+         }
+-        const info = await getLinkPreview(previewLink, {
+-            ...opts.fetchOpts,
+-            followRedirects: 'follow',
+-            handleRedirects: (baseURL, forwardedURL) => {
+-                const urlObj = new URL(baseURL);
+-                const forwardedURLObj = new URL(forwardedURL);
+-                if (retries >= maxRetry) {
+-                    return false;
+-                }
+-                if (forwardedURLObj.hostname === urlObj.hostname ||
+-                    forwardedURLObj.hostname === 'www.' + urlObj.hostname ||
+-                    'www.' + forwardedURLObj.hostname === urlObj.hostname) {
+-                    retries + 1;
+-                    return true;
+-                }
+-                else {
+-                    return false;
+-                }
+-            },
+-            headers: opts.fetchOpts
+-        });
++        let info;
++        if (isYouTubeUrl(previewLink)) {
++            info = await getYouTubeLinkPreview(previewLink);
++        } else {
++            const retries = 0;
++            const maxRetry = 5;
++            info = await getLinkPreview(previewLink, {
++                ...opts.fetchOpts,
++                followRedirects: 'follow',
++                handleRedirects: (baseURL, forwardedURL) => {
++                    const urlObj = new URL(baseURL);
++                    const forwardedURLObj = new URL(forwardedURL);
++                    if (retries >= maxRetry) {
++                        return false;
++                    }
++                    if (forwardedURLObj.hostname === urlObj.hostname ||
++                        forwardedURLObj.hostname === 'www.' + urlObj.hostname ||
++                        'www.' + forwardedURLObj.hostname === urlObj.hostname) {
++                        retries + 1;
++                        return true;
++                    }
++                    else {
++                        return false;
++                    }
++                },
++                headers: opts.fetchOpts
++            });
++        }
+         if (info && 'title' in info && info.title) {
+             const [image] = info.images;
+             const urlInfo = {
+diff --git a/lib/Utils/messages.js b/lib/Utils/messages.js
+index 2cb75675a74514692f2ce02d590b401e930a86e0..d9d160cb0034efec17921e52b651c5fa070fc8fb 100644
+--- a/lib/Utils/messages.js
++++ b/lib/Utils/messages.js
+@@ -2,7 +2,7 @@ import { Boom } from '@hapi/boom';
+ import axios from 'axios';
+ import { randomBytes } from 'crypto';
+ import { promises as fs } from 'fs';
+-import {} from 'stream';
++import { } from 'stream';
+ import { proto } from '../../WAProto/index.js';
+ import { CALL_AUDIO_PREFIX, CALL_VIDEO_PREFIX, MEDIA_KEYS, URL_REGEX, WA_DEFAULT_EPHEMERAL } from '../Defaults/index.js';
+ import { WAMessageStatus, WAProto } from '../Types/index.js';
+@@ -170,7 +170,7 @@ export const prepareWAMessageMedia = async (message, options) => {
+                     logger?.debug('computed audio duration');
+                 }
+                 if (requiresWaveformProcessing) {
+-                    uploadData.waveform = await getAudioWaveform(originalFilePath, logger);
++                    uploadData.waveform = await getAudioWaveform(options.waveformProxy || originalFilePath, logger);
+                     logger?.debug('processed waveform');
+                 }
+                 if (requiresAudioBackground) {
+@@ -535,8 +535,8 @@ export const generateWAMessageFromContent = (jid, message, options) => {
+         }
+     }
+     if (
+-    // if we want to send a disappearing message
+-    !!options?.ephemeralExpiration &&
++        // if we want to send a disappearing message
++        !!options?.ephemeralExpiration &&
+         // and it's not a protocol message -- delete, toggle disappear message
+         key !== 'protocolMessage' &&
+         // already not converted to disappearing message
