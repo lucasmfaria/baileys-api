@@ -100,6 +100,7 @@ export class BaileysConnection {
   private clearAuthState: AuthenticationState["keys"]["clear"] | null;
   private clearOnlinePresenceTimeout: ReturnType<typeof setTimeout> | null =
     null;
+  private keepAliveInterval: ReturnType<typeof setInterval> | null = null;
   private reconnectCount = 0;
 
   constructor(phoneNumber: string, options: BaileysConnectionOptions) {
@@ -163,6 +164,10 @@ export class BaileysConnection {
         keys: makeCacheableSignalKeyStore(state.keys, logger),
       },
       markOnlineOnConnect: false,
+      keepAliveIntervalMs: 15_000,
+      retryRequestDelayMs: 5_000,
+      defaultQueryTimeoutMs: 60_000,
+      connectTimeoutMs: 60_000,
       logger: baileysLogger,
       browser: Browsers.windows(this.clientName),
       syncFullHistory: this.syncFullHistory,
@@ -248,6 +253,10 @@ export class BaileysConnection {
   }
 
   private async close() {
+    if (this.keepAliveInterval) {
+      clearInterval(this.keepAliveInterval);
+      this.keepAliveInterval = null;
+    }
     await this.clearAuthState?.();
     this.clearAuthState = null;
     this.socket = null;
@@ -478,6 +487,12 @@ export class BaileysConnection {
 
     if (data.connection === "open") {
       this.reconnectCount = 0;
+
+      if (!this.keepAliveInterval) {
+        this.keepAliveInterval = setInterval(() => {
+          this.socket?.sendPresenceUpdate("available");
+        }, 30_000);
+      }
     }
 
     this.sendToWebhook({
